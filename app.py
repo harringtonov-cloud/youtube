@@ -67,6 +67,11 @@ def render(msg=""):
     return PAGE.format(msg=msg, videos=videos_html())
 
 
+@app.get("/api/health")
+def health():
+    return "ok"
+
+
 @app.get("/")
 def index():
     return render()
