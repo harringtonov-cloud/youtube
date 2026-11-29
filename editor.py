@@ -4,6 +4,7 @@
   YT_API_KEY      необязательно. Ключ YouTube Data API v3. Без него поиск идёт через yt-dlp
   PEXELS_API_KEY  ключ Pexels (бесплатно). Нужен для SOURCE=pexels: стоковые видео без блокировок
   PIXABAY_API_KEY ключ Pixabay (бесплатно). Нужен для SOURCE=pixabay
+  RANKING         "true" = номера #N на клипах (формат «рейтинг»)
   SOURCE          "pexels" | "pixabay" | "youtube" (по умолчанию: pexels или pixabay, смотря какой ключ задан)
   VIDEO_URLS      необязательно. Ссылки/ID через запятую: тогда поиск пропускается
   TOPIC           тема поиска (по умолчанию "funny moments")
@@ -18,6 +19,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import urllib.parse
@@ -35,7 +37,20 @@ SOURCE = os.environ.get("SOURCE", "").strip().lower() or (
     "pexels" if PEXELS_KEY else "pixabay" if PIXABAY_KEY else "youtube")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+
+def find_font():
+    for f in (os.environ.get("FONT", ""), "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+              "/system/fonts/Roboto-Bold.ttf", "/system/fonts/Roboto-Regular.ttf",
+              "/system/fonts/DroidSans-Bold.ttf", "/system/fonts/DroidSans.ttf",
+              "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf"):
+        if f and os.path.exists(f):
+            return f
+    return None
+
+
+FONT = find_font()
+RANKING = os.environ.get("RANKING", "").lower() == "true"
 
 WORK = "work"
 OUT = "out"
@@ -243,8 +258,8 @@ def download(video):
 
 
 def best_start(video, seg):
-    """Если есть график 'Most replayed' берём его пик, иначе начало ролика (там крючок)."""
-    start = 0.0
+    """Если есть график 'Most replayed' берём его пик. Иначе None (тогда ищем самый громкий кусок)."""
+    start = None
     try:
         with open(f"{WORK}/{video['id']}.info.json", encoding="utf-8") as f:
             heat = json.load(f).get("heatmap")
@@ -253,7 +268,31 @@ def best_start(video, seg):
             start = (peak["start_time"] + peak["end_time"]) / 2 - seg / 2
     except Exception:
         pass
+    if start is None:
+        return None
     return max(0.0, min(start, max(0.0, video["duration"] - seg)))
+
+
+def loudest_start(path, duration, seg):
+    """Самый громкий кусок (смех, крик, реакция) считаем главным моментом."""
+    cmd = ["ffmpeg", "-v", "error", "-i", path, "-vn", "-af",
+           "aresample=8000,asetnsamples=n=4000:p=0,astats=metadata=1:reset=1,"
+           "ametadata=print:key=lavfi.astats.Overall.RMS_level:file=-", "-f", "null", "-"]
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=300).stdout
+        levels = []
+        for line in out.splitlines():
+            if line.startswith("lavfi.astats.Overall.RMS_level="):
+                v = line.split("=", 1)[1].strip()
+                levels.append(-100.0 if "inf" in v or v == "nan" else float(v))
+        n = max(1, int(seg * 2))
+        if len(levels) <= n:
+            return 0.0
+        best = max(range(len(levels) - n + 1), key=lambda i: sum(levels[i:i + n]))
+        return max(0.0, min(best / 2, duration - seg))
+    except Exception as e:
+        print("Громкость не посчитана:", e)
+        return 0.0
 
 
 def has_audio(path):
@@ -262,11 +301,18 @@ def has_audio(path):
     return bool(r.stdout.strip())
 
 
-def cut(video, path, idx):
+def cut(video, path, idx, label=None):
     seg = min(SEG, video["duration"])
     start = best_start(video, seg)
+    if start is None:
+        start = loudest_start(path, video["duration"], seg)
     out = f"{WORK}/clip{idx}.mp4"
     vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p"
+    if label and FONT:
+        with open(f"{WORK}/label{idx}.txt", "w") as f:
+            f.write(label)
+        vf += (f",drawtext=fontfile={FONT}:textfile={WORK}/label{idx}.txt:fontcolor=yellow:fontsize=150:"
+               "borderw=8:bordercolor=black:x=60:y=h*0.30")
     if has_audio(path):
         cmd = ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{seg:.2f}", "-i", path, "-vf", vf,
                "-af", "aresample=44100", "-ac", "2"]
@@ -280,7 +326,7 @@ def cut(video, path, idx):
 
 
 def make_title(clips):
-    fallback = TOPIC.upper()[:40]
+    fallback = (("RANKING " if RANKING else "") + TOPIC.upper())[:40]
     if not GEMINI_KEY:
         return fallback
     names = "; ".join(c["title"] for c in clips)
@@ -305,6 +351,10 @@ def assemble(clip_files, title):
             f.write(f"file '{os.path.abspath(c)}'\n")
     joined = f"{WORK}/joined.mp4"
     run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"{WORK}/list.txt", "-c", "copy", joined])
+    if not FONT:
+        print("Шрифт не найден: заголовок пропускаю.")
+        shutil.copy(joined, f"{OUT}/video.mp4")
+        return
     with open(f"{WORK}/title.txt", "w") as f:
         f.write(title)
     draw = (f"drawtext=fontfile={FONT}:textfile={WORK}/title.txt:fontcolor=white:fontsize=84:"
@@ -337,6 +387,7 @@ def main():
         sys.exit("Нет видео для работы (поиск ничего не вернул).")
     print(f"Найдено подходящих: {len(candidates)}")
     used, clip_files = [], []
+    total = min(COUNT, len(candidates))
     for v in candidates:
         if len(clip_files) >= COUNT:
             break
@@ -345,7 +396,8 @@ def main():
             print("Пропускаю (не скачалось):", v["id"])
             continue
         try:
-            clip_files.append(cut(v, path, len(clip_files)))
+            label = f"#{total - len(clip_files)}" if RANKING else None
+            clip_files.append(cut(v, path, len(clip_files), label))
             used.append(v)
         except subprocess.CalledProcessError:
             print("Пропускаю (ошибка ffmpeg):", v["id"])
