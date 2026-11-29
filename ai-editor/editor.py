@@ -1,7 +1,8 @@
 """AI-редактор Shorts: ищет быстрорастущие Shorts, режет лучшие моменты и собирает подборку 9:16.
 
 Переменные окружения:
-  YT_API_KEY      обязательно. Ключ YouTube Data API v3 (бесплатно)
+  YT_API_KEY      необязательно. Ключ YouTube Data API v3. Без него поиск идёт через yt-dlp
+  VIDEO_URLS      необязательно. Ссылки/ID через запятую: тогда поиск пропускается
   TOPIC           тема поиска (по умолчанию "funny moments")
   COUNT           сколько клипов склеить (по умолчанию 5)
   SEG             длина куска из каждого клипа, сек (по умолчанию 8)
@@ -23,6 +24,7 @@ TOPIC = os.environ.get("TOPIC", "funny moments").strip() or "funny moments"
 COUNT = int(os.environ.get("COUNT", "5"))
 SEG = float(os.environ.get("SEG", "8"))
 CC_ONLY = os.environ.get("CC_ONLY", "true").lower() == "true"
+VIDEO_URLS = [u.strip() for u in os.environ.get("VIDEO_URLS", "").replace("\n", ",").split(",") if u.strip()]
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -49,6 +51,43 @@ def iso_to_sec(d):
     m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", d)
     h, mi, s = (int(x) if x else 0 for x in m.groups())
     return h * 3600 + mi * 60 + s
+
+
+def ytdlp_json(args):
+    cmd = ["yt-dlp", "-J", "--no-warnings"] + args
+    if os.path.exists("cookies.txt"):
+        cmd += ["--cookies", "cookies.txt"]
+    r = subprocess.run(cmd, capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stderr[-600:])
+        return None
+    return json.loads(r.stdout)
+
+
+def norm(e):
+    return {"id": e["id"], "title": e.get("title") or e["id"],
+            "channel": e.get("channel") or e.get("uploader") or "?",
+            "duration": int(e.get("duration") or 60), "views": int(e.get("view_count") or 0), "vph": 0}
+
+
+def videos_from_urls():
+    """Режим без API: берём ссылки, которые ты дал сам."""
+    result = []
+    for u in VIDEO_URLS:
+        info = ytdlp_json(["--no-playlist", u if u.startswith("http") else f"https://www.youtube.com/watch?v={u}"])
+        if info:
+            result.append(norm(info))
+    return result
+
+
+def search_ytdlp():
+    """Режим без API: поиск через yt-dlp. Лицензию (Creative Commons) и дату этот режим не проверяет."""
+    print("ВНИМАНИЕ: поиск без API, лицензия видео не проверяется.")
+    info = ytdlp_json(["--flat-playlist", f"ytsearch30:{TOPIC} shorts"])
+    entries = (info or {}).get("entries") or []
+    result = [norm(e) for e in entries if e and e.get("id") and 5 <= int(e.get("duration") or 0) <= 60]
+    result.sort(key=lambda x: x["views"], reverse=True)
+    return result
 
 
 def find_videos():
@@ -168,13 +207,18 @@ def assemble(clip_files, title):
 
 
 def main():
-    if not API_KEY:
-        sys.exit("Нет YT_API_KEY")
     if os.environ.get("YT_COOKIES"):
         with open("cookies.txt", "w") as f:
             f.write(os.environ["YT_COOKIES"])
 
-    candidates = find_videos()
+    if VIDEO_URLS:
+        candidates = videos_from_urls()
+    elif API_KEY:
+        candidates = find_videos()
+    else:
+        candidates = search_ytdlp()
+    if not candidates:
+        sys.exit("Нет видео для работы (поиск ничего не вернул).")
     print(f"Найдено подходящих: {len(candidates)}")
     used, clip_files = [], []
     for v in candidates:

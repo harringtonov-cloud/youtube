@@ -12,6 +12,9 @@ on:
       cc_only:
         description: "Только Creative Commons (true/false)"
         default: "true"
+      urls:
+        description: "Свои ссылки через запятую (необязательно, поиск тогда не нужен)"
+        default: ""
 
 permissions:
   contents: write
@@ -41,6 +44,7 @@ jobs:
           TOPIC: ${{ github.event.inputs.topic }}
           COUNT: ${{ github.event.inputs.count }}
           CC_ONLY: ${{ github.event.inputs.cc_only }}
+          VIDEO_URLS: ${{ github.event.inputs.urls }}
         run: python editor.py
       - name: Публикация в Releases
         env:
