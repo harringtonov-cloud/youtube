@@ -1,0 +1,207 @@
+"""AI-редактор Shorts: ищет быстрорастущие Shorts, режет лучшие моменты и собирает подборку 9:16.
+
+Переменные окружения:
+  YT_API_KEY      обязательно. Ключ YouTube Data API v3 (бесплатно)
+  TOPIC           тема поиска (по умолчанию "funny moments")
+  COUNT           сколько клипов склеить (по умолчанию 5)
+  SEG             длина куска из каждого клипа, сек (по умолчанию 8)
+  CC_ONLY         "true" = только видео с лицензией Creative Commons (по умолчанию true)
+  GEMINI_API_KEY  необязательно. Бесплатный ключ Google AI Studio для придумывания заголовка
+  YT_COOKIES      необязательно. Содержимое cookies.txt, если YouTube просит войти
+"""
+import datetime
+import json
+import os
+import re
+import subprocess
+import sys
+import urllib.parse
+import urllib.request
+
+API_KEY = os.environ.get("YT_API_KEY", "")
+TOPIC = os.environ.get("TOPIC", "funny moments").strip() or "funny moments"
+COUNT = int(os.environ.get("COUNT", "5"))
+SEG = float(os.environ.get("SEG", "8"))
+CC_ONLY = os.environ.get("CC_ONLY", "true").lower() == "true"
+GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
+FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+WORK = "work"
+OUT = "out"
+os.makedirs(WORK, exist_ok=True)
+os.makedirs(OUT, exist_ok=True)
+
+
+def run(cmd, **kw):
+    print("+", " ".join(str(c) for c in cmd), flush=True)
+    return subprocess.run(cmd, check=True, **kw)
+
+
+def api(endpoint, params):
+    params = dict(params, key=API_KEY)
+    url = f"https://www.googleapis.com/youtube/v3/{endpoint}?" + urllib.parse.urlencode(params)
+    with urllib.request.urlopen(url, timeout=30) as r:
+        return json.load(r)
+
+
+def iso_to_sec(d):
+    m = re.fullmatch(r"PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?", d)
+    h, mi, s = (int(x) if x else 0 for x in m.groups())
+    return h * 3600 + mi * 60 + s
+
+
+def find_videos():
+    """Ищем свежие короткие видео и сортируем по VPH (просмотры в час)."""
+    since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    params = {
+        "part": "snippet", "q": TOPIC + " shorts", "type": "video", "videoDuration": "short",
+        "order": "viewCount", "publishedAfter": since, "maxResults": 50,
+    }
+    if CC_ONLY:
+        params["videoLicense"] = "creativeCommon"
+    ids = [i["id"]["videoId"] for i in api("search", params).get("items", [])]
+    if not ids:
+        sys.exit("Ничего не найдено. Попробуй другую тему или CC_ONLY=false.")
+    items = api("videos", {"part": "contentDetails,statistics,snippet", "id": ",".join(ids)}).get("items", [])
+    now = datetime.datetime.now(datetime.timezone.utc)
+    result = []
+    for v in items:
+        dur = iso_to_sec(v["contentDetails"]["duration"])
+        if dur > 60 or dur < 5:
+            continue
+        pub = datetime.datetime.fromisoformat(v["snippet"]["publishedAt"].replace("Z", "+00:00"))
+        hours = max((now - pub).total_seconds() / 3600, 1)
+        views = int(v["statistics"].get("viewCount", 0))
+        result.append({
+            "id": v["id"], "title": v["snippet"]["title"], "channel": v["snippet"]["channelTitle"],
+            "duration": dur, "views": views, "vph": views / hours,
+        })
+    result.sort(key=lambda x: x["vph"], reverse=True)
+    return result
+
+
+def download(video):
+    out = f"{WORK}/{video['id']}.mp4"
+    cmd = ["yt-dlp", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format", "mp4",
+           "--write-info-json", "-o", f"{WORK}/{video['id']}.%(ext)s", "--no-playlist",
+           "--extractor-args", "youtube:player_client=default,mweb"]
+    if os.path.exists("cookies.txt"):
+        cmd += ["--cookies", "cookies.txt"]
+    cmd.append(f"https://www.youtube.com/watch?v={video['id']}")
+    try:
+        run(cmd)
+    except subprocess.CalledProcessError:
+        return None
+    return out if os.path.exists(out) else None
+
+
+def best_start(video, seg):
+    """Если есть график 'Most replayed' берём его пик, иначе начало ролика (там крючок)."""
+    start = 0.0
+    try:
+        with open(f"{WORK}/{video['id']}.info.json", encoding="utf-8") as f:
+            heat = json.load(f).get("heatmap")
+        if heat:
+            peak = max(heat, key=lambda h: h["value"])
+            start = (peak["start_time"] + peak["end_time"]) / 2 - seg / 2
+    except Exception:
+        pass
+    return max(0.0, min(start, max(0.0, video["duration"] - seg)))
+
+
+def has_audio(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                        "stream=index", "-of", "csv=p=0", path], capture_output=True, text=True)
+    return bool(r.stdout.strip())
+
+
+def cut(video, path, idx):
+    seg = min(SEG, video["duration"])
+    start = best_start(video, seg)
+    out = f"{WORK}/clip{idx}.mp4"
+    vf = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920,setsar=1,fps=30,format=yuv420p"
+    if has_audio(path):
+        cmd = ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{seg:.2f}", "-i", path, "-vf", vf,
+               "-af", "aresample=44100", "-ac", "2"]
+    else:
+        cmd = ["ffmpeg", "-y", "-ss", f"{start:.2f}", "-t", f"{seg:.2f}", "-i", path,
+               "-f", "lavfi", "-t", f"{seg:.2f}", "-i", "anullsrc=r=44100:cl=stereo",
+               "-map", "0:v", "-map", "1:a", "-vf", vf]
+    cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-c:a", "aac", "-b:a", "128k", out]
+    run(cmd)
+    return out
+
+
+def make_title(clips):
+    fallback = TOPIC.upper()[:40]
+    if not GEMINI_KEY:
+        return fallback
+    names = "; ".join(c["title"] for c in clips)
+    prompt = (f"Придумай один цепляющий заголовок для YouTube Shorts подборки на тему '{TOPIC}'. "
+              f"Максимум 5 слов, только латиница, без эмодзи и кавычек. Клипы: {names}. Ответь только заголовком.")
+    body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode()
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent?key={GEMINI_KEY}"
+    try:
+        req = urllib.request.Request(url, body, {"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            text = json.load(r)["candidates"][0]["content"]["parts"][0]["text"]
+        text = re.sub(r"[^\x20-\x7E]", "", text).strip().strip('"')
+        return text[:50] or fallback
+    except Exception as e:
+        print("Gemini не сработал:", e)
+        return fallback
+
+
+def assemble(clip_files, title):
+    with open(f"{WORK}/list.txt", "w") as f:
+        for c in clip_files:
+            f.write(f"file '{os.path.abspath(c)}'\n")
+    joined = f"{WORK}/joined.mp4"
+    run(["ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", f"{WORK}/list.txt", "-c", "copy", joined])
+    with open(f"{WORK}/title.txt", "w") as f:
+        f.write(title)
+    draw = (f"drawtext=fontfile={FONT}:textfile={WORK}/title.txt:fontcolor=white:fontsize=84:"
+            "borderw=6:bordercolor=black:x=(w-text_w)/2:y=h*0.12:enable='between(t,0,3.5)'")
+    run(["ffmpeg", "-y", "-i", joined, "-vf", draw, "-c:v", "libx264", "-preset", "veryfast",
+         "-crf", "23", "-c:a", "copy", f"{OUT}/video.mp4"])
+
+
+def main():
+    if not API_KEY:
+        sys.exit("Нет YT_API_KEY")
+    if os.environ.get("YT_COOKIES"):
+        with open("cookies.txt", "w") as f:
+            f.write(os.environ["YT_COOKIES"])
+
+    candidates = find_videos()
+    print(f"Найдено подходящих: {len(candidates)}")
+    used, clip_files = [], []
+    for v in candidates:
+        if len(clip_files) >= COUNT:
+            break
+        path = download(v)
+        if not path:
+            print("Пропускаю (не скачалось):", v["id"])
+            continue
+        try:
+            clip_files.append(cut(v, path, len(clip_files)))
+            used.append(v)
+        except subprocess.CalledProcessError:
+            print("Пропускаю (ошибка ffmpeg):", v["id"])
+    if not clip_files:
+        sys.exit("Не удалось скачать ни одного видео (возможно, YouTube блокирует IP, добавь YT_COOKIES).")
+
+    title = make_title(used)
+    assemble(clip_files, title)
+
+    lines = [f"Заголовок: {title}", f"Тема: {TOPIC}", "", "Источники (укажи в описании при публикации):"]
+    for v in used:
+        lines.append(f"- {v['title']} | {v['channel']} | https://youtu.be/{v['id']} | {v['views']} просм.")
+    with open(f"{OUT}/info.txt", "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
+    print("Готово: out/video.mp4")
+
+
+if __name__ == "__main__":
+    main()
