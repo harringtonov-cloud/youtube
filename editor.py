@@ -220,8 +220,9 @@ def download(video):
     if video.get("file"):
         return download_file(video)
     out = f"{WORK}/{video['id']}.mp4"
-    cmd = ["yt-dlp", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format", "mp4",
-           "--write-info-json", "-o", f"{WORK}/{video['id']}.%(ext)s", "--no-playlist"]
+    cmd = ["yt-dlp", "-f", "bv*[height<=1080]+ba/b[height<=1080]/bv*+ba/b", "--merge-output-format", "mp4",
+           "--write-info-json", "-o", f"{WORK}/{video['id']}.%(ext)s", "--no-playlist",
+           "--js-runtimes", "node", "--remote-components", "ejs:github"]
     if os.path.exists("cookies.txt"):
         cmd += ["--cookies", "cookies.txt"]
     else:
@@ -230,6 +231,13 @@ def download(video):
     try:
         run(cmd)
     except subprocess.CalledProcessError:
+        if not os.environ.get("_FORMATS_SHOWN"):  # один раз показываем, какие форматы вообще доступны
+            os.environ["_FORMATS_SHOWN"] = "1"
+            dbg = ["yt-dlp", "-F", "--js-runtimes", "node", "--remote-components", "ejs:github"]
+            if os.path.exists("cookies.txt"):
+                dbg += ["--cookies", "cookies.txt"]
+            r = subprocess.run(dbg + [f"https://www.youtube.com/watch?v={video['id']}"], capture_output=True, text=True)
+            print("--- yt-dlp -F ---\n" + (r.stdout + r.stderr)[-1500:])
         return None
     return out if os.path.exists(out) else None
 
