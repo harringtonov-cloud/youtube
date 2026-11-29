@@ -2,6 +2,8 @@
 
 Переменные окружения:
   YT_API_KEY      необязательно. Ключ YouTube Data API v3. Без него поиск идёт через yt-dlp
+  PEXELS_API_KEY  ключ Pexels (бесплатно). Нужен для SOURCE=pexels: стоковые видео без блокировок
+  SOURCE          "pexels" | "youtube" (по умолчанию pexels, если задан PEXELS_API_KEY)
   VIDEO_URLS      необязательно. Ссылки/ID через запятую: тогда поиск пропускается
   TOPIC           тема поиска (по умолчанию "funny moments")
   COUNT           сколько клипов склеить (по умолчанию 5)
@@ -13,6 +15,7 @@
 import datetime
 import json
 import os
+import random
 import re
 import subprocess
 import sys
@@ -25,6 +28,8 @@ COUNT = int(os.environ.get("COUNT", "5"))
 SEG = float(os.environ.get("SEG", "8"))
 CC_ONLY = os.environ.get("CC_ONLY", "true").lower() == "true"
 VIDEO_URLS = [u.strip() for u in os.environ.get("VIDEO_URLS", "").replace("\n", ",").split(",") if u.strip()]
+PEXELS_KEY = os.environ.get("PEXELS_API_KEY", "")
+SOURCE = os.environ.get("SOURCE", "").strip().lower() or ("pexels" if PEXELS_KEY else "youtube")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -120,7 +125,57 @@ def find_videos():
     return result
 
 
+def pexels_get(url):
+    req = urllib.request.Request(url, headers={"Authorization": PEXELS_KEY, "User-Agent": "ai-editor"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def pexels_pick_file(files):
+    """Выбираем вертикальный mp4 ближе всего к Full HD."""
+    mp4 = [f for f in files if f.get("file_type") == "video/mp4" and f.get("link")]
+    portrait = [f for f in mp4 if (f.get("height") or 0) > (f.get("width") or 0)] or mp4
+    if not portrait:
+        return None
+    return min(portrait, key=lambda f: abs((f.get("height") or 0) - 1920))["link"]
+
+
+def search_pexels():
+    """Стоковые видео Pexels: бесплатные, лицензия разрешает использование без указания автора."""
+    q = urllib.parse.urlencode({"query": TOPIC, "orientation": "portrait", "per_page": 40})
+    data = pexels_get(f"https://api.pexels.com/videos/search?{q}")
+    result = []
+    for v in data.get("videos", []):
+        link = pexels_pick_file(v.get("video_files", []))
+        if not link or not (3 <= int(v.get("duration") or 0) <= 60):
+            continue
+        result.append({"id": f"px{v['id']}", "title": f"{TOPIC} #{v['id']}",
+                       "channel": (v.get("user") or {}).get("name", "Pexels"),
+                       "duration": int(v["duration"]), "views": 0, "vph": 0,
+                       "file": link, "page": v.get("url", "https://www.pexels.com")})
+    random.shuffle(result)  # каждый запуск даёт разную подборку
+    return result
+
+
+def download_file(video):
+    out = f"{WORK}/{video['id']}.mp4"
+    try:
+        req = urllib.request.Request(video["file"], headers={"User-Agent": "ai-editor"})
+        with urllib.request.urlopen(req, timeout=120) as r, open(out, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                f.write(chunk)
+    except Exception as e:
+        print("Не скачалось:", e)
+        return None
+    return out
+
+
 def download(video):
+    if video.get("file"):
+        return download_file(video)
     out = f"{WORK}/{video['id']}.mp4"
     cmd = ["yt-dlp", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format", "mp4",
            "--write-info-json", "-o", f"{WORK}/{video['id']}.%(ext)s", "--no-playlist",
@@ -213,6 +268,10 @@ def main():
 
     if VIDEO_URLS:
         candidates = videos_from_urls()
+    elif SOURCE == "pexels":
+        if not PEXELS_KEY:
+            sys.exit("Нет PEXELS_API_KEY (секрет репозитория).")
+        candidates = search_pexels()
     elif API_KEY:
         candidates = find_videos()
     else:
@@ -241,7 +300,8 @@ def main():
 
     lines = [f"Заголовок: {title}", f"Тема: {TOPIC}", "", "Источники (укажи в описании при публикации):"]
     for v in used:
-        lines.append(f"- {v['title']} | {v['channel']} | https://youtu.be/{v['id']} | {v['views']} просм.")
+        link = v.get("page") or f"https://youtu.be/{v['id']}"
+        lines.append(f"- {v['title']} | {v['channel']} | {link}" + (f" | {v['views']} просм." if v["views"] else ""))
     with open(f"{OUT}/info.txt", "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
     print("Готово: out/video.mp4")

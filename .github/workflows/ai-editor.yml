@@ -12,6 +12,9 @@ on:
       cc_only:
         description: "Только Creative Commons (true/false)"
         default: "true"
+      source:
+        description: "Источник: pexels (бесплатные стоки, без блокировок) или youtube"
+        default: "pexels"
       urls:
         description: "Свои ссылки через запятую (необязательно, поиск тогда не нужен)"
         default: ""
@@ -41,6 +44,8 @@ jobs:
           TOPIC: ${{ github.event.inputs.topic }}
           COUNT: ${{ github.event.inputs.count }}
           CC_ONLY: ${{ github.event.inputs.cc_only }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          SOURCE: ${{ github.event.inputs.source }}
           VIDEO_URLS: ${{ github.event.inputs.urls }}
         run: python editor.py
       - name: Публикация в Releases
