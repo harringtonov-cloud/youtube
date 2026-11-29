@@ -3,7 +3,8 @@
 Переменные окружения:
   YT_API_KEY      необязательно. Ключ YouTube Data API v3. Без него поиск идёт через yt-dlp
   PEXELS_API_KEY  ключ Pexels (бесплатно). Нужен для SOURCE=pexels: стоковые видео без блокировок
-  SOURCE          "pexels" | "youtube" (по умолчанию pexels, если задан PEXELS_API_KEY)
+  PIXABAY_API_KEY ключ Pixabay (бесплатно). Нужен для SOURCE=pixabay
+  SOURCE          "pexels" | "pixabay" | "youtube" (по умолчанию: pexels или pixabay, смотря какой ключ задан)
   VIDEO_URLS      необязательно. Ссылки/ID через запятую: тогда поиск пропускается
   TOPIC           тема поиска (по умолчанию "funny moments")
   COUNT           сколько клипов склеить (по умолчанию 5)
@@ -29,7 +30,9 @@ SEG = float(os.environ.get("SEG", "8"))
 CC_ONLY = os.environ.get("CC_ONLY", "true").lower() == "true"
 VIDEO_URLS = [u.strip() for u in os.environ.get("VIDEO_URLS", "").replace("\n", ",").split(",") if u.strip()]
 PEXELS_KEY = os.environ.get("PEXELS_API_KEY", "")
-SOURCE = os.environ.get("SOURCE", "").strip().lower() or ("pexels" if PEXELS_KEY else "youtube")
+PIXABAY_KEY = os.environ.get("PIXABAY_API_KEY", "")
+SOURCE = os.environ.get("SOURCE", "").strip().lower() or (
+    "pexels" if PEXELS_KEY else "pixabay" if PIXABAY_KEY else "youtube")
 GEMINI_KEY = os.environ.get("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-2.0-flash")
 FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
@@ -157,6 +160,29 @@ def search_pexels():
     return result
 
 
+def pixabay_get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "ai-editor"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return json.load(r)
+
+
+def search_pixabay():
+    """Стоковые видео Pixabay: бесплатные, лицензия Pixabay разрешает использование."""
+    q = urllib.parse.urlencode({"key": PIXABAY_KEY, "q": TOPIC, "per_page": 50, "safesearch": "true"})
+    data = pixabay_get(f"https://pixabay.com/api/videos/?{q}")
+    result = []
+    for h in data.get("hits", []):
+        sizes = h.get("videos") or {}
+        pick = next((sizes[k] for k in ("large", "medium", "small") if sizes.get(k, {}).get("url")), None)
+        if not pick or not (3 <= int(h.get("duration") or 0) <= 60):
+            continue
+        result.append({"id": f"pb{h['id']}", "title": f"{TOPIC} #{h['id']}", "channel": h.get("user", "Pixabay"),
+                       "duration": int(h["duration"]), "views": 0, "vph": 0,
+                       "file": pick["url"], "page": h.get("pageURL", "https://pixabay.com")})
+    random.shuffle(result)
+    return result
+
+
 def download_file(video):
     out = f"{WORK}/{video['id']}.mp4"
     try:
@@ -272,6 +298,10 @@ def main():
         if not PEXELS_KEY:
             sys.exit("Нет PEXELS_API_KEY (секрет репозитория).")
         candidates = search_pexels()
+    elif SOURCE == "pixabay":
+        if not PIXABAY_KEY:
+            sys.exit("Нет PIXABAY_API_KEY (секрет репозитория).")
+        candidates = search_pixabay()
     elif API_KEY:
         candidates = find_videos()
     else:
