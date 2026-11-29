@@ -1,9 +1,4 @@
+work/
+out/
+cookies.txt
 __pycache__/
-*.pyc
-.venv/
-venv/
-.env
-data/*
-!data/.gitkeep
-.pytest_cache/
-*.egg-info/
