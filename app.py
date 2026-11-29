@@ -29,7 +29,9 @@ button{{background:#e53935;color:#fff;font-weight:700}}video{{width:100%;border-
 <form method="post" action="/run">
 <input name="topic" placeholder="Тема: funny cats, football fails..." required>
 <select name="count"><option>3</option><option selected>5</option><option>8</option></select>
-<select name="cc_only"><option value="true">Только Creative Commons (безопасно)</option>
+<select name="source"><option value="pixabay">Источник: Pixabay</option>
+<option value="pexels">Источник: Pexels</option></select>
+<select name="cc_only" style="display:none"><option value="true">Только Creative Commons (безопасно)</option>
 <option value="false">Любые видео (риск жалоб)</option></select>
 <input name="password" type="password" placeholder="Пароль" required>
 <button>Сделать видео</button></form>
@@ -86,9 +88,10 @@ def run_job():
     cc_only = "false" if request.form.get("cc_only") == "false" else "true"
     if count not in {"3", "5", "8"}:
         count = "5"
+    source = "pexels" if request.form.get("source") == "pexels" else "pixabay"
     try:
         gh(f"/repos/{REPO}/actions/workflows/ai-editor.yml/dispatches",
-           {"ref": "main", "inputs": {"topic": topic, "count": count, "cc_only": cc_only}})
+           {"ref": "main", "inputs": {"topic": topic, "count": count, "cc_only": cc_only, "source": source}})
     except Exception as e:
         return render(f"<p>Ошибка запуска: {html.escape(str(e))}</p>"), 500
     return render("<p>Запущено. Видео появится ниже через несколько минут.</p>")
