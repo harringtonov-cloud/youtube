@@ -199,15 +199,33 @@ def download_file(video):
     return out
 
 
+def cookies_report():
+    """Показывает, какие куки загрузились (только имена, без значений)."""
+    try:
+        rows = [l.rstrip("\n") for l in open("cookies.txt", encoding="utf-8", errors="replace")]
+    except OSError:
+        print("cookies.txt: нет файла")
+        return
+    data = [l for l in rows if l.strip() and not l.startswith("#") or l.startswith("#HttpOnly_")]
+    tabbed = [l for l in data if len(l.split("\t")) >= 7]
+    print(f"cookies.txt: строк={len(rows)}, с данными={len(data)}, в формате Netscape (табы)={len(tabbed)}, "
+          f"первая строка={rows[0][:40] if rows else ''!r}")
+    names = {l.split("\t")[5] for l in tabbed}
+    for need in ("SID", "HSID", "SSID", "SAPISID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO", "YSC",
+                 "VISITOR_INFO1_LIVE"):
+        print(f"  {need}: {'есть' if need in names else 'НЕТ'}")
+
+
 def download(video):
     if video.get("file"):
         return download_file(video)
     out = f"{WORK}/{video['id']}.mp4"
     cmd = ["yt-dlp", "-f", "bv*[height<=1080]+ba/b", "--merge-output-format", "mp4",
-           "--write-info-json", "-o", f"{WORK}/{video['id']}.%(ext)s", "--no-playlist",
-           "--extractor-args", "youtube:player_client=default,mweb"]
+           "--write-info-json", "-o", f"{WORK}/{video['id']}.%(ext)s", "--no-playlist"]
     if os.path.exists("cookies.txt"):
         cmd += ["--cookies", "cookies.txt"]
+    else:
+        cmd += ["--extractor-args", "youtube:player_client=default,mweb"]
     cmd.append(f"https://www.youtube.com/watch?v={video['id']}")
     try:
         run(cmd)
@@ -290,7 +308,8 @@ def assemble(clip_files, title):
 def main():
     if os.environ.get("YT_COOKIES"):
         with open("cookies.txt", "w") as f:
-            f.write(os.environ["YT_COOKIES"])
+            f.write(os.environ["YT_COOKIES"].replace("\r\n", "\n").strip() + "\n")
+        cookies_report()
 
     if VIDEO_URLS:
         candidates = videos_from_urls()
